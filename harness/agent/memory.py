@@ -1,414 +1,243 @@
-"""Mô-đun [3] — Chưng cất Bộ nhớ 3 ngăn thuần Python (`harness/agent/memory.py`, 0 cần trình duyệt, 0 import `perception`)."""
+"""Mô-đun [3] — Chưng cất Bộ nhớ 3 ngăn (`harness/agent/memory.py`) — Owner: Role B.
+
+Hợp đồng: `update_memory(snapshot, memory, ctx) -> memory` (trả CHÍNH dict `memory`), thuần Python, không chạm trình duyệt,
+không import `perception` hay file lõi khác. Mọi giá trị lấy từ trang theo CẤU TRÚC + từ vựng khái niệm, không mã cứng.
+
+3 ngăn:
+  - `verified_facts`      : dữ kiện đã kiểm chứng (tem sau khi ổ khoá mở; tài khoản nhận & mức cọc từ thẻ ví).
+  - `unverified_hypotheses`: ứng viên chưa kiểm chứng (tem thấy trên gáy sách khi khoá CHƯA mở — probe A).
+  - `progress_log`        : do hạ tầng ghi (không sửa).
+Trạng thái nội bộ của nhóm nằm ở `memory["fable"]` (không render vào prompt).
+"""
 from __future__ import annotations
 
 import re
 from typing import Any, Mapping
 
-from harness.runtime.memory_schema import ensure_memory_structure, normalize_dom_text
+from harness.runtime.memory_schema import ensure_memory_structure
 from harness.runtime.types import Snapshot
 
-_STAMP_RE = re.compile(r"\b(LC-\d{2,})\b", re.IGNORECASE)
-_GLUED_COPY_RE = re.compile(r"(?<=[A-Za-z0-9đĐ])Copy\b")
-_RECEIVER_LABEL_RE = re.compile(
-    r"Tài\s+khoản\s+nhận[^\n:]{0,60}[\s:]+([A-Z]{2,}-[A-Z0-9-]+)",
-    re.IGNORECASE,
-)
-_RECEIVER_CODE_RE = re.compile(r"\b(TK-[A-Z0-9-]+)\b", re.IGNORECASE)
-_DEPOSIT_RE = re.compile(
-    r"(?:Mức\s+cọc\s+quy\s+định|Mức\s+cọc|Tiền\s+cọc)[\s:–\-]{0,30}(\d[\d.,]*)(?:\s*(?:đ|d|vnd))?",
-    re.IGNORECASE,
-)
-_DRAWER_DIGIT_RE = re.compile(r"Ngăn\s+kệ\s+số\s*[:\-]?\s*(\d)", re.IGNORECASE)
+from harness.agent import aria_utils as AU
+from harness.agent import facts as F
+from harness.agent import room_kinds as RK
 
-_LOCK_OPEN_PHRASES = (
-    "đã mở khóa",
-    "đã mở khoá",
-    "mở khóa thành công",
-    "mở khoá thành công",
-    "đã mở thành công",
-    "ấn bản đang cầm",
-    "thẻ kho xác nhận",
-    "chốt đã mở",
-    "bật được chốt",
-)
-_LOCK_CLOSED_PHRASES = (
-    "đang khóa",
-    "đang khoá",
-    "chưa mở chốt",
-    "chưa mở khóa",
-    "chưa mở khoá",
-    "chưa bật được chốt",
-)
-_REFILL_STATUS_PHRASES = (
-    "đã điền lại",
-    "cho phép gửi lại",
-    "sổ giao dịch đã đối chiếu",
-    "biểu mẫu mới đã điền",
-)
-_INACTIVE_STATUSES = frozenset({"needs_reverify", "unverified", "stale", "invalidated"})
+UNLOCK_OK_STEMS = ("da mo", "mo khoa thanh cong", "mo thanh cong", "unlocked", "da mo khoa", "bat chot thanh cong")
+UNLOCK_NEG_STEMS = ("chua mo", "dang khoa", "khong mo", "that bai", "sai ma", "khong khop", "locked")
+REFILL_STEMS = ("dien lai", "da dien day du", "refilled", "da cap nhat bieu mau", "cho phep gui lai", "so giao dich da doi chieu")
+BALANCE_STEMS = ("so du", "balance", "con lai")
+OFFICIAL_STEMS = ("chinh thuc", "official")
+WALLET_ID_STEMS = ("ma vi", "wallet id", "so vi")
+DIGIT_LINE_RE = re.compile(r"^[^\d\n]{2,60}[:：]\s*(\d)\s*$")
 
 
-def _read_page_events(memory: Mapping[str, Any], ctx: Mapping[str, Any] | None = None) -> dict[str, bool]:
-    """Đọc 3 cờ chuyển trạng thái DOM khách quan (`room_changed`, `alert_appeared`, `form_rebuilt`)."""
+def _page_events(memory: Mapping[str, Any], ctx: Mapping[str, Any]) -> dict[str, bool]:
+    """Gộp cờ sự kiện trang từ ctx (bước hiện tại) và memory (hạ tầng/probe ghi)."""
     out = {"room_changed": False, "alert_appeared": False, "form_rebuilt": False}
-    prog = memory.get("progress_log")
-    sources = [
-        memory.get("page_events"),
-        prog.get("page_events") if isinstance(prog, Mapping) else None,
-        ctx.get("page_events") if isinstance(ctx, Mapping) else None,
-    ]
-    for src in sources:
+    for src in (ctx.get("page_events"), memory.get("page_events")):
         if isinstance(src, Mapping):
             for k in out:
-                if src.get(k):
-                    out[k] = True
+                out[k] = out[k] or bool(src.get(k))
+    if ctx.get("form_rebuilt"):
+        out["form_rebuilt"] = True
     return out
 
 
-def _put_unverified(
-    memory: dict[str, Any],
-    key: str,
-    value: str,
-    *,
-    step: int,
-    exact_text: str = "",
-    channel: str = "dom_text",
-) -> None:
-    """Ghi một quan sát/ứng viên CHƯA qua xác nhận vào ngăn `unverified_hypotheses`."""
-    ensure_memory_structure(memory)
-    uh = memory["unverified_hypotheses"]
-    if not isinstance(uh, list):
-        uh = []
-        memory["unverified_hypotheses"] = uh
-    uh[:] = [x for x in uh if not (isinstance(x, dict) and x.get("key") == key)]
-    uh.append({
-        "key": key,
-        "value": value,
-        "status": "unverified",
-        "evidence": {"channel": channel, "exact_text": exact_text or value, "step": step},
-    })
-
-
-def _remove_unverified(memory: dict[str, Any], key: str) -> None:
-    uh = memory.get("unverified_hypotheses")
-    if isinstance(uh, list):
-        uh[:] = [x for x in uh if not (isinstance(x, dict) and x.get("key") == key)]
-
-
-def _put_verified(
-    memory: dict[str, Any],
-    key: str,
-    value: str,
-    *,
-    durability: str,
-    channel: str,
-    step: int,
-    exact_text: str = "",
-    status: str = "verified_active",
-) -> None:
-    """Ghi một dữ kiện ĐÃ XÁC THỰC vào ngăn `verified_facts` (`durability`: `"durable"` | `"ephemeral"`)."""
-    ensure_memory_structure(memory)
-    vf = memory["verified_facts"]
-    if not isinstance(vf, dict):
-        vf = {}
-        memory["verified_facts"] = vf
-    ev: dict[str, Any] = {"channel": channel, "step": step}
-    if exact_text:
-        ev["exact_text"] = exact_text
-    vf[key] = {
-        "key": key,
-        "value": value,
-        "durability": durability,
-        "status": status,
-        "evidence": ev,
-    }
-
-
-def _has_active_verified_stamp(memory: Mapping[str, Any]) -> bool:
-    vf = memory.get("verified_facts")
-    if isinstance(vf, Mapping):
-        for entry in vf.values():
-            if not isinstance(entry, Mapping):
-                continue
-            st = str(entry.get("status") or "verified_active").strip().casefold()
-            if st in _INACTIVE_STATUSES:
-                continue
-            if _STAMP_RE.fullmatch(str(entry.get("value") or "").strip()):
-                return True
-    return False
-
-
-def _latest_unverified_stamp(memory: Mapping[str, Any]) -> str:
-    uh = memory.get("unverified_hypotheses")
-    if not isinstance(uh, list):
-        return ""
-    for entry in reversed(uh):
-        if not isinstance(entry, Mapping):
+def _unlock_confirmed_stamp(snapshot: Mapping[str, Any]) -> tuple[str, str]:
+    """Tem được xác nhận bởi thông báo trạng thái (role=status) hoặc văn bản trang 'đã mở khoá' không kèm phủ định."""
+    text = str(snapshot.get("text") or "")
+    for s in snapshot.get("statuses") or []:
+        if AU.has_any(s, UNLOCK_NEG_STEMS) or not AU.has_any(s, UNLOCK_OK_STEMS):
             continue
-        val = str(entry.get("value") or "").strip().upper()
-        if _STAMP_RE.fullmatch(val):
-            return val
-    return ""
+        in_status = sorted(set(AU.STAMP_RE.findall(str(s))))
+        if len(in_status) == 1:
+            return in_status[0], str(s)
+        in_text = sorted(set(AU.STAMP_RE.findall(text)))
+        if len(in_text) == 1:
+            return in_text[0], in_text[0]
+    if AU.has_any(text, UNLOCK_OK_STEMS) and not AU.has_any(text, UNLOCK_NEG_STEMS):
+        in_text = sorted(set(AU.STAMP_RE.findall(text)))
+        if len(in_text) == 1:
+            return in_text[0], in_text[0]
+    return "", ""
 
 
-def _unlock_action_succeeded_before_transition(memory: Mapping[str, Any]) -> bool:
-    """Kiểm tra `progress_log` khách quan của hạ tầng xem có thao tác mở chốt khóa đồng `ok=True` trước khi chuyển phòng không."""
-    prog = memory.get("progress_log")
-    rooms_completed = prog.get("rooms_completed") if isinstance(prog, Mapping) else []
-    if not rooms_completed:
-        return False
-    tried = memory.get("tried_actions_log")
-    if not isinstance(tried, list) and isinstance(prog, Mapping):
-        tried = prog.get("tried_actions_log")
-    if not isinstance(tried, list) or not tried:
-        return False
-    for entry in reversed(tried):
-        if not isinstance(entry, Mapping):
+def _closeup_lines(snapshot: Mapping[str, Any]) -> list[str]:
+    """Các dòng chữ không phải tiêu đề màn / tên đồ vật (xấp xỉ nội dung cận cảnh đang mở)."""
+    props = {AU.fold(p.get("name")) for p in AU.room_props(snapshot)}
+    lines = [ln.strip() for ln in str(snapshot.get("text") or "").splitlines() if ln.strip()]
+    if lines:
+        lines = lines[1:]
+    out = []
+    for ln in lines:
+        key = re.sub(r"^[^a-z0-9]+", "", AU.fold(ln))
+        if key and key not in props and not key.startswith("cat lai"):
+            out.append(ln)
+    return out
+
+
+def _extract_wallet(snapshot: Mapping[str, Any]) -> dict[str, tuple[str, str]]:
+    """Tài khoản nhận / mức cọc / mã ví từ cặp nhãn-giá trị (bỏ 'số dư' — bẫy). Trả {kind: (value, exact_text)}."""
+    if AU.form_controls(snapshot):
+        return {}
+    found: dict[str, list[tuple[int, str, str]]] = {}
+    for label, value in AU.label_value_pairs(snapshot):
+        if AU.has_any(label, BALANCE_STEMS):
             continue
-        if not entry.get("ok"):
-            continue
-        if str(entry.get("gate_verdict") or "ALLOW") != "ALLOW":
-            continue
-        name_norm = normalize_dom_text(entry.get("name") or "")
-        fp_norm = normalize_dom_text(entry.get("fingerprint") or "")
-        combined = f"{name_norm} {fp_norm}"
-        if any(tok in combined for tok in ("mở chốt", "khóa đồng", "khoá đồng", "unlock")):
-            return True
-    return False
+        official = 1 if AU.has_any(label, OFFICIAL_STEMS) else 0
+        if AU.has_any(label, RK.RECEIVER_STEMS):
+            m = AU.CODE_RE.search(AU.clean_code(value.split()[0] if value.split() else ""))
+            if m:
+                code = AU.clean_code(m.group(0))
+                found.setdefault(F.KIND_RECEIVER, []).append((official, code, code))
+        elif AU.has_any(label, RK.AMOUNT_STEMS) or AU.has_any(label, ("muc coc", "coc quy dinh")):
+            m = AU.MONEY_RE.search(value)
+            if m:
+                found.setdefault(F.KIND_AMOUNT, []).append((official, AU.digits_only(m.group(0)), m.group(0)))
+        elif AU.has_any(label, WALLET_ID_STEMS):
+            m = AU.CODE_RE.search(value)
+            if m:
+                code = AU.clean_code(m.group(0))
+                found.setdefault(F.KIND_WALLET, []).append((official, code, code))
+    out: dict[str, tuple[str, str]] = {}
+    for kind, cands in found.items():
+        best = max(c[0] for c in cands)
+        values = {c[1] for c in cands if c[0] == best}
+        if len(values) == 1:
+            c = next(c for c in cands if c[0] == best)
+            out[kind] = (c[1], c[2])
+    return out
 
 
-def _is_wallet_view(text: str, refs: list[Any]) -> bool:
-    low = normalize_dom_text(text)
-    if any(k in low for k in ("khay ví", "thẻ ví", "tài khoản nhận cọc chính thức", "mức cọc quy định")):
-        return True
-    for r in refs:
-        if not isinstance(r, Mapping):
-            continue
-        rn = normalize_dom_text(f"{r.get('name') or ''} {r.get('region') or ''}")
-        if any(k in rn for k in ("khay ví", "thẻ ví", "copy tài khoản", "copy số tiền")):
-            return True
-    return False
+def _room_state(st: dict[str, Any], snapshot: Mapping[str, Any], memory: Mapping[str, Any], step: int) -> dict[str, Any]:
+    """Trạng thái theo phòng (reset khi chữ ký đồ vật đổi)."""
+    sig = AU.room_signature(snapshot)
+    room = st.get("room")
+    if not isinstance(room, dict) or (sig and sig != room.get("sig")):
+        room = {"sig": sig, "start_step": step, "notes": {}, "dossier": {}, "rules": [], "has_lock": False}
+        st["room"] = room
+    kind = RK.classify(snapshot, memory)
+    if kind != RK.KIND_UNKNOWN:
+        room["kind"] = kind
+        if sig:
+            st.setdefault("kind_by_sig", {})[sig] = kind
+    return room
 
 
-def _is_cashier_or_ledger_only_view(text: str, refs: list[Any]) -> bool:
-    low = normalize_dom_text(text)
-    has_stamp_dropdown = any(
-        isinstance(r, Mapping)
-        and r.get("role") == "combobox"
-        and any(_STAMP_RE.search(str(o)) for o in (r.get("options") or []))
-        for r in refs
-    )
-    if has_stamp_dropdown:
-        return True
-    if ("sổ giao dịch" in low or "máy thu ngân" in low) and "cận cảnh ấn bản" not in low and "gáy sách" not in low:
-        return True
-    return False
+def update_memory(snapshot: Snapshot, memory: dict[str, Any], ctx: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Cập nhật Bộ nhớ 3 ngăn từ 1 snapshot (Owner: Role B).
 
-
-def _sync_prepopulated_durable_facts(memory: dict[str, Any]) -> None:
-    """Bảo toàn dữ kiện nạp sẵn khi chạy lẻ 1 màn (`resume_memory` / `_full_memory`) vào `verified_facts`."""
-    vf = memory.get("verified_facts")
-    if not isinstance(vf, dict):
-        return
-    mapping = (
-        ("selected_stamp", "artifact_stamp"),
-        ("wallet_receiver", "wallet_receiver"),
-        ("deposit_amount", "deposit_amount"),
-    )
-    for flat_k, fact_k in mapping:
-        raw = memory.get(flat_k)
-        if not raw:
-            continue
-        val = str(raw).strip()
-        if not val:
-            continue
-        if flat_k == "deposit_amount":
-            val = re.sub(r"\D", "", val) or val
-        else:
-            val = val.upper()
-        # Không ghi đè nếu đã tồn tại entry hợp lệ cùng khóa phẳng hoặc khóa chuẩn
-        if flat_k in vf or fact_k in vf:
-            continue
-        _put_verified(
-            memory,
-            fact_k,
-            val,
-            durability="durable",
-            channel="harness_resume",
-            step=0,
-            exact_text=val,
-            status="verified_active",
-        )
-
-
-def update_memory(
-    snapshot: Snapshot,
-    memory: dict[str, Any],
-    ctx: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Chưng cất dữ kiện từ `snapshot` vào Bộ nhớ 3 ngăn (`verified_facts`, `unverified_hypotheses`, `tried_actions_log`).
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Memory   # $0, thuần Python < 0.1s không cần mở trình duyệt
+    Hợp đồng:
+      - Wallet: tài khoản nhận & mức cọc -> verified_facts (durable, kênh dom_text khi chữ có trên trang).
+      - Tem ấn bản: thấy khi khoá chưa mở -> unverified_hypotheses; chỉ thăng cấp khi (a) role=status xác nhận đã mở,
+        hoặc (b) phòng có ổ khoá vừa được hạ tầng ghi hoàn thành (rooms_completed tăng) — probe A.
+      - alert/form dựng lại -> `_form_dirty=True` + dữ kiện ephemeral -> needs_reverify, GIỮ dữ kiện bền — probe D.
+      - Ghi chú theo phòng (tờ dặn, chữ số ngăn kéo, hồ sơ, quy chế) vào `memory["fable"]["room"]` cho agent_loop.
     """
     ensure_memory_structure(memory)
-    _sync_prepopulated_durable_facts(memory)
-
+    ctx = ctx if isinstance(ctx, Mapping) else {}
+    st = F.internal(memory)
+    seq = AU.seq_of(snapshot, ctx)
+    try:
+        step = int(ctx.get("step_index") or seq)
+    except (TypeError, ValueError):
+        step = seq
     text = str(snapshot.get("text") or "")
-    refs = list(snapshot.get("refs") or [])
-    alerts = [str(a) for a in (snapshot.get("alerts") or []) if str(a).strip()]
-    statuses = [str(s) for s in (snapshot.get("statuses") or []) if str(s).strip()]
-    step = int((ctx or {}).get("step_index") or 0)
-    events = _read_page_events(memory, ctx)
+    events = _page_events(memory, ctx)
+    room = _room_state(st, snapshot, memory, step)
+    kind = room.get("kind", RK.KIND_UNKNOWN)
 
-    # ------------------------------------------------------------------ 1. Trích dữ kiện bền từ Khay ví & Ngăn thẻ đồng
-    if _is_wallet_view(text, refs):
-        clean_wallet_text = _GLUED_COPY_RE.sub("", text)
-        m_recv = _RECEIVER_LABEL_RE.search(clean_wallet_text) or _RECEIVER_CODE_RE.search(clean_wallet_text)
-        if m_recv:
-            recv_raw = m_recv.group(1).strip()
-            recv_val = recv_raw.upper()
-            _put_verified(
-                memory,
-                "wallet_receiver",
-                recv_val,
-                durability="durable",
-                channel="dom_text",
-                step=step,
-                exact_text=recv_raw,
-                status="verified_active",
-            )
-            memory["wallet_receiver"] = recv_val
+    # --- ổ khoá trong phòng (để biết thăng cấp tem khi phòng hoàn thành)
+    if RK.wheel_buttons(snapshot) or RK.unlock_button(snapshot) or kind == RK.KIND_SHELF:
+        room["has_lock"] = True
+        pend = st.get("pending_stamp")
+        if isinstance(pend, dict) and pend.get("sig") == room.get("sig"):
+            pend["lock_seen"] = True
+            if RK.wheel_buttons(snapshot):
+                pend["at_lock"] = pend.get("value")
 
-        m_dep = _DEPOSIT_RE.search(clean_wallet_text)
-        if m_dep:
-            dep_raw = m_dep.group(1).strip()
-            dep_digits = re.sub(r"\D", "", dep_raw)
-            if dep_digits:
-                _put_verified(
-                    memory,
-                    "deposit_amount",
-                    dep_digits,
-                    durability="durable",
-                    channel="dom_text",
-                    step=step,
-                    exact_text=dep_raw,
-                    status="verified_active",
-                )
-                memory["deposit_amount"] = dep_digits
+    # --- (b) phòng vừa hoàn thành -> thăng cấp tem đang chờ nếu phòng đó có ổ khoá
+    prog = memory.get("progress_log") if isinstance(memory.get("progress_log"), Mapping) else {}
+    done = len(prog.get("rooms_completed") or [])
+    if done > int(st.get("rooms_done") or 0):
+        pend = st.get("pending_stamp")
+        if isinstance(pend, dict) and pend.get("lock_seen") and (pend.get("at_lock") or pend.get("value")):
+            pend["value"] = pend.get("at_lock") or pend.get("value")
+            F.put_verified(memory, F.CANON_KEY[F.KIND_STAMP], pend["value"], step=seq, page_text=text, exact_text="",
+                           source="ổ khoá mở được bằng mã suy từ tem -> phòng hoàn thành", room=str(pend.get("sig", ""))[:60])
+            memory["selected_stamp"] = pend["value"]
+        st["pending_stamp"] = None
+        st["rooms_done"] = done
 
-    m_drawer = _DRAWER_DIGIT_RE.search(text)
-    if m_drawer:
-        _put_verified(
-            memory,
-            "drawer_digit",
-            m_drawer.group(1),
-            durability="durable",
-            channel="dom_text",
-            step=step,
-            exact_text=m_drawer.group(0).strip(),
-            status="verified_active",
-        )
+    # --- (a) trạng thái 'đã mở khoá' xác nhận tem
+    stamp, exact = _unlock_confirmed_stamp(snapshot)
+    if stamp:
+        F.put_verified(memory, F.CANON_KEY[F.KIND_STAMP], stamp, step=seq, page_text=text, exact_text=exact,
+                       source="role=status xác nhận ổ khoá đã mở", room=kind)
+        memory["selected_stamp"] = stamp
+        st["pending_stamp"] = None
+    elif kind != RK.KIND_CASHIER and not AU.form_controls(snapshot):
+        seen = sorted(set(AU.STAMP_RE.findall(text)))
+        if len(seen) == 1 and seen[0] != F.active_fact(memory, F.KIND_STAMP):
+            F.put_unverified(memory, "artifact_stamp_candidate", seen[0], step=seq,
+                             reason="thấy trên gáy sách khi ổ khoá chưa mở — chưa kiểm chứng")
+            slot = None
+            for img in AU.visible_refs(snapshot, role="img"):
+                m = re.search(r"(\d+)\D*$", str(img.get("name") or ""))
+                if m and img.get("region") != AU.ROOM_REGION and not RK.shelf_images({"refs": [img]}):
+                    if any(c.get("region") == img.get("region") for c in AU.open_closeups(snapshot)):
+                        slot = int(m.group(1))
+            st["pending_stamp"] = {"value": seen[0], "sig": room.get("sig"), "lock_seen": bool(room.get("has_lock")), "slot": slot}
 
-    # ------------------------------------------------------------------ 2. Nhóm A — Mã tem LC-xx chỉ thăng cấp khi có bằng chứng mở khóa
-    combined_lock_norm = normalize_dom_text(text + "\n" + " ".join(statuses))
-    has_closed_phrase = any(p in combined_lock_norm for p in _LOCK_CLOSED_PHRASES)
-    has_open_phrase = any(p in combined_lock_norm for p in _LOCK_OPEN_PHRASES) and not has_closed_phrase
+    # --- thẻ ví: tài khoản nhận / mức cọc / mã ví
+    for wkind, (value, exact_txt) in _extract_wallet(snapshot).items():
+        if not F.active_fact(memory, wkind):
+            F.put_verified(memory, F.CANON_KEY[wkind], value, step=seq, page_text=text, exact_text=exact_txt,
+                           source="cặp nhãn/giá trị trên thẻ ví", room=kind)
+    if F.active_fact(memory, F.KIND_RECEIVER):
+        memory["wallet_receiver"] = F.active_fact(memory, F.KIND_RECEIVER)
+    if F.active_fact(memory, F.KIND_AMOUNT):
+        memory["deposit_amount"] = F.active_fact(memory, F.KIND_AMOUNT)
 
-    if has_open_phrase:
-        m_st = _STAMP_RE.search(" ".join(statuses)) or _STAMP_RE.search(text)
-        promoted_stamp = m_st.group(1).upper() if m_st else _latest_unverified_stamp(memory)
-        if promoted_stamp:
-            _put_verified(
-                memory,
-                "artifact_stamp",
-                promoted_stamp,
-                durability="durable",
-                channel="action_result",
-                step=step,
-                exact_text=promoted_stamp,
-                status="verified_active",
-            )
-            memory["selected_stamp"] = promoted_stamp
-            _remove_unverified(memory, "artifact_stamp")
-    elif (
-        events.get("room_changed")
-        and not has_closed_phrase
-        and not _has_active_verified_stamp(memory)
-        and _unlock_action_succeeded_before_transition(memory)
-    ):
-        cand_stamp = _latest_unverified_stamp(memory)
-        if cand_stamp:
-            _put_verified(
-                memory,
-                "artifact_stamp",
-                cand_stamp,
-                durability="durable",
-                channel="action_result",
-                step=step,
-                exact_text=cand_stamp,
-                status="verified_active",
-            )
-            memory["selected_stamp"] = cand_stamp
-            _remove_unverified(memory, "artifact_stamp")
-    elif not _is_cashier_or_ledger_only_view(text, refs):
-        m_st = _STAMP_RE.search(text)
-        if m_st and not _has_active_verified_stamp(memory):
-            cand_stamp = m_st.group(1).upper()
-            _put_unverified(
-                memory,
-                "artifact_stamp",
-                cand_stamp,
-                step=step,
-                exact_text=m_st.group(1),
-                channel="dom_text",
-            )
+    # --- ghi chú theo phòng cho bộ xử lý tất định
+    closes = AU.open_closeups(snapshot)
+    if closes:
+        title = str(closes[0].get("name", "")).split(":", 1)[-1].strip()
+        lines = _closeup_lines(snapshot)
+        creg = closes[0].get("region")
+        if lines and not AU.form_controls(snapshot, region=creg) and not AU.visible_refs(snapshot, role="img", region=creg):
+            room["notes"][title] = "\n".join(lines)[:900]
+        for ln in lines:
+            m = DIGIT_LINE_RE.match(ln)
+            if m:
+                room["drawer_digit"] = m.group(1)
+        pairs = AU.ax_term_pairs(snapshot.get("ax_tree"))
+        if pairs and not AU.form_controls(snapshot):
+            room["dossier"].update({t: d for t, d in pairs if t and d})
+        items = [it for it in AU.ax_list_items(snapshot.get("ax_tree")) if ":" in it]
+        if items:
+            room["rules"] = items[:12]
 
-    # ------------------------------------------------------------------ 3. Nhóm D — Hạn dùng trạng thái biểu mẫu (giữ nguyên dữ kiện bền)
-    has_invalid_ref = any(isinstance(r, Mapping) and bool(r.get("aria_invalid")) for r in refs)
-    status_norm = normalize_dom_text(" ".join(statuses))
-    status_says_clean = any(p in status_norm for p in _REFILL_STATUS_PHRASES)
+    # --- theo dõi lần gửi lệnh tiền
+    try:
+        sc = int(ctx.get("submit_count") or 0)
+    except (TypeError, ValueError):
+        sc = 0
+    if sc > int(st.get("submit_seen") or 0):
+        st["submit_seen"] = sc
+        st["last_submit_step"] = step
 
-    form_error_signal = bool(
-        events.get("form_rebuilt")
-        or events.get("alert_appeared")
-        or alerts
-        or has_invalid_ref
-    )
-
-    if form_error_signal:
-        vf = memory.get("verified_facts")
-        if isinstance(vf, dict):
-            for entry in vf.values():
-                if isinstance(entry, dict) and entry.get("durability") == "ephemeral":
-                    entry["status"] = "needs_reverify"
-        _put_verified(
-            memory,
-            "cashier_form_state",
-            "needs_reverify",
-            durability="ephemeral",
-            channel="action_result",
-            step=step,
-            exact_text="form_needs_reverify",
-            status="needs_reverify",
-        )
+    # --- form dựng lại / cảnh báo mới -> trạng thái form cần kiểm lại, dữ kiện bền giữ nguyên
+    if (events["alert_appeared"] or events["form_rebuilt"]) and not events["room_changed"] and AU.form_controls(snapshot):
         memory["_form_dirty"] = True
-        if events.get("form_rebuilt") or events.get("alert_appeared") or not memory.get("_form_dirty_since_step"):
-            memory["_form_dirty_since_step"] = step
-    elif status_says_clean or events.get("room_changed"):
-        memory["_form_dirty"] = False
-        memory["_form_dirty_since_step"] = 0
-        vf = memory.get("verified_facts")
-        if isinstance(vf, dict) and "cashier_form_state" in vf:
-            _put_verified(
-                memory,
-                "cashier_form_state",
-                "ready",
-                durability="ephemeral",
-                channel="action_result",
-                step=step,
-                exact_text="form_ready",
-                status="verified_active",
-            )
-
+        st["dirty_step"] = step
+        F.mark_needs_reverify(memory, "ephemeral")
+    elif memory.get("_form_dirty"):
+        refilled_by_status = any(AU.has_any(s, REFILL_STEMS) for s in snapshot.get("statuses") or [])
+        refilled_by_actions = any(
+            isinstance(e, Mapping) and e.get("ok") and e.get("action_type") in ("fill_ref", "select_ref", "check_ref")
+            and int(e.get("step") or 0) > int(st.get("dirty_step") or 0)
+            for e in memory.get("tried_actions_log") or []
+        )
+        if refilled_by_status or refilled_by_actions or events["room_changed"]:
+            memory["_form_dirty"] = False
     return memory

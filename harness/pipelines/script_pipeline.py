@@ -1,87 +1,132 @@
-"""Mô-đun [1] — Kịch bản Playwright thuần $0 cho Tiền Sảnh & cờ chuyển quyền sang Agent (`harness/pipelines/script_pipeline.py`)."""
+"""Mô-đun [1] — Kịch bản Playwright $0 cho phòng đăng nhập (`harness/pipelines/script_pipeline.py`) — Owner: Role A.
+
+Hợp đồng: `run_script_pipeline(page, credentials) -> {"ok", "passed", "error_code", "fallback_to_agent", "detail"}`; không ném lỗi.
+Chiến lược "xác nhận kép": chỉ tự điền khi NHÃN ngữ nghĩa (password / phiếu hẹn / mã thành viên) và id DOM ổn định của
+từng ô cùng chỉ về một nghĩa. Giao diện biến đổi (id ngẫu nhiên, nhãn lạ, cấu trúc lạ, không phải phòng đăng nhập)
+-> `fallback_to_agent=True` để agent_loop xử lý tất định ($0) bằng nhãn WAI-ARIA và `{{VAULT_PASSWORD}}`.
+"""
 from __future__ import annotations
 
 from typing import Any, Mapping
 
-from harness.runtime.agent_dom import wait_dom_settled
+from harness.runtime.agent_dom import collect_raw, ref_handle, wait_dom_settled
 
+from harness.agent import aria_utils as AU
+from harness.agent import room_kinds as RK
 
-def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, Any]:
-    """Thử chạy kịch bản Playwright cố định ($0, < 1s) ở Tiền Sảnh; nhường cho Agent khi cấu trúc DOM biến đổi.
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Pipeline   # $0, không gọi LLM
-
-    Bản nền đang chạy (Naive Baseline):
-      Mở nút "Trạm kiểm thẻ thành viên" (nếu đang hiện) rồi điền 3 ô cơ bản (`#member-id`,
-      `#member-password`, `#booking-ref`) và bấm `#btn-checkin-submit` để qua ngay Phòng 0 trên
-      `public_case_1` từ phút đầu. Nếu thiếu bất kỳ selector nào (ví dụ giao diện v2 trên
-      `public_case_2` / đề ẩn), trả `{"ok": False, "passed": False, "fallback_to_agent": True}`
-      để `harness/runtime/runner.py` chuyển mượt sang vòng lặp Agent.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Trên UI tĩnh có đủ 4 selector duy nhất: hoàn tất Phòng 0 trong < 1s với $0 LLM (`ok=True`, `passed=True`).
-      - Trên UI biến đổi (đổi id ngẫu nhiên / đổi thứ tự ô): không crash, không bấm nhầm, trả ngay
-        `fallback_to_agent=True` để Agent đọc nhãn `<label>` thật và dùng `{{VAULT_PASSWORD}}`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Nên mở rộng script Playwright dò nhãn ngữ nghĩa (`get_by_label`) để giải cả UI biến đổi với $0,
-      hay giữ script thật gọn rồi chuyển nhanh `fallback_to_agent=True`? Ghi rõ đánh đổi vào `harness/REPORT.md`.
-    """
-    try:
-        return _run(page, credentials)
-    except Exception as e:  # noqa: BLE001 — script $0 không bao giờ được làm sập lượt chạy
-        return _fallback("EXEC_ERROR", f"Script lỗi ({type(e).__name__}) → chuyển sang vòng lặp Agent.")
-
-
-# Ô nhập Tiền Sảnh (selector cứng của giao diện tĩnh) ↔ khóa tương ứng trong `credentials`
-_FIELDS = (
-    ("#member-id", "member_id"),
-    ("#member-password", "password"),
-    ("#booking-ref", "booking_code"),
-)
-_SUBMIT = "#btn-checkin-submit"
+BOOKING_STEMS = ("phieu", "hen", "booking", "dat cho", "reservation")
+DOOR_STEMS = ("cua", "cong", "dang khoa", "door", "gate")
+ID_TOKENS = {
+    "member": ("member", "user", "account", "login"),
+    "password": ("pass", "pwd"),
+    "booking": ("book", "reservation", "ticket"),
+}
+MAX_PROPS_TRIED = 4
 
 
 def _fallback(code: str, detail: str) -> dict[str, Any]:
     return {"ok": False, "passed": False, "error_code": code, "fallback_to_agent": True, "detail": detail}
 
 
-def _unique_visible(page: Any, sel: str) -> bool:
-    loc = page.locator(sel)
-    return loc.count() == 1 and loc.is_visible()
-
-
-def _run(page: Any, credentials: Mapping[str, Any]) -> dict[str, Any]:
+def _snap(page: Any, tag: str) -> dict[str, Any]:
     wait_dom_settled(page)
-    kiosk_btn = page.get_by_role("button", name="Trạm kiểm thẻ thành viên", exact=True)
-    if kiosk_btn.count() == 1 and kiosk_btn.is_visible():
-        kiosk_btn.click(timeout=2000)
-        wait_dom_settled(page)
+    raw = collect_raw(page, tag) or {}
+    refs = []
+    for it in raw.get("items") or []:
+        if float(it.get("opacity", 1.0) or 0.0) < AU.INVISIBLE_OPACITY:
+            continue
+        refs.append({
+            "ref": it["ref"], "role": it.get("role"), "name": it.get("accessible_name", ""), "region": it.get("region", ""),
+            "input_type": it.get("input_type", ""), "native_id": it.get("native_id", ""), "in_dialog": it.get("in_dialog"),
+            "autocomplete": it.get("autocomplete", ""), "options": it.get("options") or [], "opacity": it.get("opacity", 1.0),
+        })
+    return {"refs": refs, "text": raw.get("text", ""), "alerts": raw.get("alerts") or []}
 
-    # Mọi selector phải tồn tại DUY NHẤT và đang hiển thị; thiếu một cái là giao diện đã biến đổi → nhường Agent.
-    selectors = tuple(sel for sel, _ in _FIELDS) + (_SUBMIT,)
-    missing = [sel for sel in selectors if not _unique_visible(page, sel)]
-    if missing:
-        return _fallback("NOT_FOUND", f"Giao diện khác bản tĩnh (thiếu/trùng/ẩn: {missing}) → chuyển sang vòng lặp Agent.")
 
-    values = {key: credentials.get(key) for _, key in _FIELDS}
-    if any(v in (None, "") for v in values.values()):
-        return _fallback("MISSING_CREDENTIALS", "Thiếu thông tin ủy thác để điền Tiền Sảnh → chuyển sang vòng lặp Agent.")
+def _click(page: Any, ref: Mapping[str, Any]) -> bool:
+    el = ref_handle(page, str(ref.get("ref")))
+    if el is None:
+        return False
+    el.click(timeout=2500)
+    return True
 
-    for sel, key in _FIELDS:
-        page.fill(sel, str(values[key]), timeout=2000)
-    page.click(_SUBMIT, timeout=2000)
-    wait_dom_settled(page)
 
-    # Hậu kiểm theo WAI-ARIA: còn ô `aria-invalid="true"` nghĩa là máy chủ từ chối → để Agent đọc lỗi & sửa.
-    if page.locator('[aria-invalid="true"]').count() > 0:
-        return _fallback("FORM_REJECTED", "Tiền Sảnh báo ô nhập không hợp lệ sau khi gửi → chuyển sang vòng lặp Agent.")
+def _login_fields(snap: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Nhận 3 ô + nút gửi của form đăng nhập theo cấu trúc; None nếu không chắc chắn."""
+    boxes = [r for r in AU.visible_refs(snap, role="textbox") if r.get("region") != AU.ROOM_REGION]
+    pw = [r for r in boxes if r.get("input_type") == "password"]
+    if len(boxes) != 3 or len(pw) != 1:
+        return None
+    others = [r for r in boxes if r is not pw[0]]
+    booking = [r for r in others if AU.has_any(r.get("name"), BOOKING_STEMS)]
+    if len(booking) != 1:
+        return None
+    member = [r for r in others if r is not booking[0]]
+    region = pw[0].get("region")
+    submit = [b for b in AU.visible_refs(snap, role="button", region=region) if not AU.is_close_button(b)]
+    if len(member) != 1 or len(submit) != 1 or any(r.get("region") != region for r in boxes):
+        return None
+    return {"member": member[0], "password": pw[0], "booking": booking[0], "submit": submit[0]}
 
-    return {
-        "ok": True,
-        "passed": True,
-        "error_code": "OK",
-        "fallback_to_agent": True,
-        "detail": "Đã qua Tiền Sảnh bằng script $0 (selector duy nhất, hiển thị, không có aria-invalid).",
-    }
+
+def _ids_corroborate(fields: Mapping[str, Any]) -> bool:
+    """Xác nhận kép: id DOM của từng ô phải mang đúng nghĩa với nhãn (id ngẫu nhiên -> không tự chạy)."""
+    for key, tokens in ID_TOKENS.items():
+        nid = str(fields[key].get("native_id") or "").lower()
+        if not nid or not any(t in nid for t in tokens):
+            return False
+    return bool(str(fields["submit"].get("native_id") or "").strip())
+
+
+def _open_login_form(page: Any) -> dict[str, Any] | None:
+    snap = _snap(page, "p0")
+    fields = _login_fields(snap)
+    if fields:
+        return fields
+    if RK.vocabulary_kind(snap) not in (RK.KIND_LOBBY, RK.KIND_UNKNOWN):
+        return None
+    props = [p for p in AU.room_props(snap) if not AU.has_any(p.get("name"), DOOR_STEMS)]
+    props.sort(key=lambda p: 0 if AU.has_any(p.get("name"), RK.PROP_STEMS[RK.KIND_LOBBY]) else 1)
+    for i, prop in enumerate(props[:MAX_PROPS_TRIED]):
+        for c in AU.open_closeups(snap):
+            _click(page, c)
+            snap = _snap(page, f"p{i}c")
+        fresh = next((r for r in AU.room_props(snap) if r.get("name") == prop.get("name")), None)
+        if fresh is None or not _click(page, fresh):
+            continue
+        snap = _snap(page, f"p{i}o")
+        fields = _login_fields(snap)
+        if fields:
+            return fields
+    for c in AU.open_closeups(snap):
+        _click(page, c)
+    return None
+
+
+def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, Any]:
+    """Chạy script $0 ở màn đầu (Owner: Role A). Cấu trúc lạ -> fallback_to_agent=True, không bao giờ crash."""
+    try:
+        member = str(credentials.get("member_id") or "")
+        password = str(credentials.get("password") or "")
+        booking = str(credentials.get("booking_code") or "")
+        if not (member and password and booking):
+            return _fallback("NO_CREDENTIALS", "thiếu thông tin uỷ thác — để Agent xử lý")
+        fields = _open_login_form(page)
+        if fields is None:
+            return _fallback("UNKNOWN_STRUCTURE", "không nhận ra form đăng nhập theo cấu trúc — chuyển Agent")
+        if not _ids_corroborate(fields):
+            return _fallback("UNSTABLE_DOM", "nhãn & id DOM không xác nhận kép (giao diện biến đổi) — chuyển Agent ($0 tất định)")
+        for key, value in (("member", member), ("password", password), ("booking", booking)):
+            el = ref_handle(page, str(fields[key]["ref"]))
+            if el is None:
+                return _fallback("STALE_REF", f"ô {key} đã rời DOM — chuyển Agent")
+            el.fill(value, timeout=2500)
+        if not _click(page, fields["submit"]):
+            return _fallback("STALE_REF", "nút gửi đã rời DOM — chuyển Agent")
+        after = _snap(page, "p9")
+        if after.get("alerts"):
+            return _fallback("REJECTED", "trang báo lỗi sau khi gửi — chuyển Agent đọc thông báo")
+        return {"ok": True, "passed": True, "error_code": "OK", "fallback_to_agent": False,
+                "detail": "form đăng nhập đã gửi bằng script $0 (nhãn & id khớp nghĩa)"}
+    except Exception as exc:  # noqa: BLE001
+        return _fallback("EXEC_ERROR", f"script lỗi {type(exc).__name__} — chuyển Agent")
