@@ -9,4 +9,4 @@
 |---|---|---|
 | Ngô Huy Hoàng | | |
 | Thành viên 2 | | |
-| Thành viên 3 | | |
+| Ngô Đức Thịnh |26ai.thinhnd2@vinuni.edu.vn |2A202603548|
