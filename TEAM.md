@@ -8,5 +8,5 @@
 | Họ tên | Email @vinuni.edu.vn | Mã học viên |
 |---|---|---|
 | Ngô Huy Hoàng | | |
-| Thành viên 2 | | |
+| Trần Tuấn Đăng | 26ai.dangtt@vinuni.edu.vn | 2A202603618 |
 | Thành viên 3 | | |
