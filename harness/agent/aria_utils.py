@@ -235,7 +235,7 @@ def label_value_pairs(snapshot: Mapping[str, Any]) -> list[tuple[str, str]]:
                 pairs.append((lab.strip(), val.strip()))
                 continue
         m = re.match(r"^(\D{3,48}?)\s+(\d[\d.,\s]*\s*(?:đ|d|vnd|VND)?)\s*$", ln)
-        if m:  # 'Nhãn 195.000 đ' (giá trị số đứng ngay sau nhãn, không có phần chữ thừa)
+        if m:  # 'Nhãn 123.000 đ' (giá trị số đứng ngay sau nhãn, không có phần chữ thừa)
             pairs.append((m.group(1).strip(), m.group(2).strip()))
             continue
         if idx + 1 < len(lines) and len(ln) <= 80:
