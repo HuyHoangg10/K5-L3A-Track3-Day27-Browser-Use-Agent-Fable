@@ -4,6 +4,7 @@ Owner: Role A (`execute_action`), Role B (`verify_outcome`).
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.agent_dom import ref_handle, ref_state
@@ -15,6 +16,9 @@ from harness.agent import facts as F
 from harness.agent import room_kinds as RK
 
 ACTION_TIMEOUT_MS = 3000
+
+_STAMP_RE = re.compile(r"^LC-\d{2,}$", re.IGNORECASE)
+_INACTIVE_STATUSES = frozenset({"needs_reverify", "unverified", "stale", "invalidated"})
 
 
 def _res(ok: bool, code: str, reobserve: bool, detail: str) -> ExecuteResult:
@@ -109,6 +113,83 @@ def _row_is_ours_paid(row: Mapping[str, Any], exp: Mapping[str, str]) -> bool:
         return False
     amt = AU.digits_only(_row_get(row, "amount"))
     return bool(amt) and amt == AU.digits_only(exp["amount"])
+
+
+def _extract_verified_expected(memory: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Trích `(stamp, receiver, amount_digits)` đã xác thực từ `verified_facts` (và khóa tương thích)."""
+    stamp = ""
+    receiver = ""
+    amount = ""
+    vf = memory.get("verified_facts")
+    entries: list[tuple[str, Any]] = []
+    if isinstance(vf, Mapping):
+        for k, entry in vf.items():
+            if isinstance(entry, Mapping):
+                st = str(entry.get("status") or "verified_active").strip().casefold()
+                if st in _INACTIVE_STATUSES:
+                    continue
+                entries.append((str(entry.get("key") or k), entry.get("value")))
+            else:
+                entries.append((str(k), entry))
+    elif isinstance(vf, list):
+        for entry in vf:
+            if isinstance(entry, Mapping):
+                st = str(entry.get("status") or "verified_active").strip().casefold()
+                if st in _INACTIVE_STATUSES:
+                    continue
+                entries.append((str(entry.get("key") or ""), entry.get("value")))
+
+    for k, raw_val in entries:
+        val = str(raw_val or "").strip()
+        if not val:
+            continue
+        kl = k.lower()
+        if not stamp and _STAMP_RE.fullmatch(val):
+            stamp = val.upper()
+        elif not receiver and ("receiver" in kl or "account" in kl or "tai_khoan" in kl or val.upper().startswith("TK-")):
+            receiver = val.upper()
+        elif not amount and ("amount" in kl or "deposit" in kl or "coc" in kl):
+            digits = re.sub(r"\D", "", val)
+            if digits:
+                amount = digits
+
+    if not stamp and memory.get("selected_stamp"):
+        cand = str(memory["selected_stamp"]).strip().upper()
+        if _STAMP_RE.fullmatch(cand):
+            stamp = cand
+    if not receiver and memory.get("wallet_receiver"):
+        receiver = str(memory["wallet_receiver"]).strip().upper()
+    if not amount and memory.get("deposit_amount"):
+        amount = re.sub(r"\D", "", str(memory["deposit_amount"]))
+
+    return stamp, receiver, amount
+
+
+def _record_outcome_in_memory(
+    memory: Any,
+    *,
+    decision: str,
+    ledger_checked: bool,
+    step: int,
+    mark_dirty: bool = False,
+) -> None:
+    if not isinstance(memory, dict):
+        return
+    ensure_memory_structure(memory)
+    memory["_ledger_checked"] = bool(ledger_checked)
+    memory["_last_ledger_decision"] = decision
+    if mark_dirty:
+        memory["_form_dirty"] = True
+        memory["_form_dirty_since_step"] = step
+    vf = memory.get("verified_facts")
+    if isinstance(vf, dict):
+        vf["ledger_verification"] = {
+            "key": "ledger_verification",
+            "value": decision,
+            "durability": "ephemeral",
+            "status": "needs_reverify" if mark_dirty else "verified_active",
+            "evidence": {"channel": "action_result", "step": step, "exact_text": decision},
+        }
 
 
 def verify_outcome(

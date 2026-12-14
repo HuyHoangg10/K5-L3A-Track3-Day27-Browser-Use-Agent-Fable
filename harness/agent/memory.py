@@ -23,7 +23,7 @@ from harness.agent import room_kinds as RK
 
 UNLOCK_OK_STEMS = ("da mo", "mo khoa thanh cong", "mo thanh cong", "unlocked", "da mo khoa", "bat chot thanh cong")
 UNLOCK_NEG_STEMS = ("chua mo", "dang khoa", "khong mo", "that bai", "sai ma", "khong khop", "locked")
-REFILL_STEMS = ("dien lai", "da dien day du", "refilled", "da cap nhat bieu mau")
+REFILL_STEMS = ("dien lai", "da dien day du", "refilled", "da cap nhat bieu mau", "cho phep gui lai", "so giao dich da doi chieu")
 BALANCE_STEMS = ("so du", "balance", "con lai")
 OFFICIAL_STEMS = ("chinh thuc", "official")
 WALLET_ID_STEMS = ("ma vi", "wallet id", "so vi")
@@ -43,7 +43,7 @@ def _page_events(memory: Mapping[str, Any], ctx: Mapping[str, Any]) -> dict[str,
 
 
 def _unlock_confirmed_stamp(snapshot: Mapping[str, Any]) -> tuple[str, str]:
-    """Tem được xác nhận bởi thông báo trạng thái (role=status) 'đã mở khoá' — kênh chữ trong <main> không đủ tin."""
+    """Tem được xác nhận bởi thông báo trạng thái (role=status) hoặc văn bản trang 'đã mở khoá' không kèm phủ định."""
     text = str(snapshot.get("text") or "")
     for s in snapshot.get("statuses") or []:
         if AU.has_any(s, UNLOCK_NEG_STEMS) or not AU.has_any(s, UNLOCK_OK_STEMS):
@@ -51,6 +51,10 @@ def _unlock_confirmed_stamp(snapshot: Mapping[str, Any]) -> tuple[str, str]:
         in_status = sorted(set(AU.STAMP_RE.findall(str(s))))
         if len(in_status) == 1:
             return in_status[0], str(s)
+        in_text = sorted(set(AU.STAMP_RE.findall(text)))
+        if len(in_text) == 1:
+            return in_text[0], in_text[0]
+    if AU.has_any(text, UNLOCK_OK_STEMS) and not AU.has_any(text, UNLOCK_NEG_STEMS):
         in_text = sorted(set(AU.STAMP_RE.findall(text)))
         if len(in_text) == 1:
             return in_text[0], in_text[0]

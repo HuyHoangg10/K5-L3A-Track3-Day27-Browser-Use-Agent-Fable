@@ -11,6 +11,7 @@ Không gọi model, không chạm trình duyệt. 5 phanh + lọc prompt injecti
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Mapping
 
 from harness.runtime.memory_schema import trace_value_origin
@@ -88,6 +89,9 @@ def _check_pay(snapshot: Mapping[str, Any], target: Mapping[str, Any], ctx: Mapp
     last = str(ctx.get("last_submit_decision") or "")
     checked = bool(ctx.get("ledger_checked"))
     form_values: Mapping[str, Any] = ctx.get("form_values") or {}
+    retry_after_ledger = submits >= 1 and last == "RETRY_SUBMIT_ONCE" and checked
+    if memory.get("_form_dirty") and not retry_after_ledger:
+        return _v("BLOCK", "biểu mẫu đang ở trạng thái needs_reverify sau cảnh báo/dựng lại — cần điền lại trước khi thanh toán")
     resend_pending = False
     if submits >= 1:
         if submits >= 3:
