@@ -49,6 +49,26 @@ def _tried_since(memory: Mapping[str, Any], since: int) -> list[Mapping[str, Any
     return [e for e in memory.get("tried_actions_log") or [] if isinstance(e, Mapping) and int(e.get("step") or 0) >= since]
 
 
+def _unlock_tries(memory: Mapping[str, Any], since: int) -> list[Mapping[str, Any]]:
+    """Các lần bấm nút mở chốt đã thực thi trong phòng hiện tại (cũ -> mới)."""
+    return [e for e in _tried_since(memory, since) if e.get("ok") and AU.has_any(e.get("name"), RK.UNLOCK_STEMS)]
+
+
+def _pulled_slots(memory: Mapping[str, Any], since: int, until: int, imgs: list[Mapping[str, Any]]) -> set[int]:
+    """Vị trí trên giá đã rút ra (bấm nút có số cuối tên, cùng vùng với ảnh giá) trước bước `until`."""
+    regions = {str(r.get("region") or "") for r in imgs}
+    out: set[int] = set()
+    for e in _tried_since(memory, since):
+        if not e.get("ok") or e.get("action_type") != "click_ref" or int(e.get("step") or 0) > until:
+            continue
+        if str(e.get("region") or "") not in regions:
+            continue
+        m = re.search(r"(\d+)\s*$", str(e.get("name") or ""))
+        if m:
+            out.add(int(m.group(1)))
+    return out
+
+
 def _done_on(memory: Mapping[str, Any], since: int, ref: Mapping[str, Any], types: tuple[str, ...]) -> bool:
     fp = str(ref.get("fingerprint") or "")
     return any(e.get("ok") and e.get("action_type") in types and str(e.get("fingerprint")) == fp for e in _tried_since(memory, since))
@@ -154,9 +174,35 @@ def shelf(snapshot: Mapping[str, Any], route: Mapping[str, Any], ctx: Mapping[st
         if not route.get("use_visual_decision"):
             return None
         return {"type": "visual_triage_shelf", "query": request, "reason": "kênh chữ mù — chọn ấn bản theo tờ dặn bằng Multimodal Decision"}
+
+    # Lần mở khoá đầu thất bại => ấn bản thị giác chọn là sai. Còn đúng 1 lần thử (security_gate chặn lần 3):
+    # hỏi lại thị giác 1 lần, loại các vị trí đã thử, rồi rút ấn bản mới và đặt mã mới.
+    unlock_tries = _unlock_tries(memory, since)
+    if len(unlock_tries) >= 2:
+        return None
+    retry = len(unlock_tries) == 1
+    if retry:
+        bad = _pulled_slots(memory, since, int(unlock_tries[0].get("step") or 0), imgs)
+        rs = st.get("shelf_retry") if isinstance(st.get("shelf_retry"), dict) else {}
+        if rs.get("sig") != room.get("sig"):
+            rs = {"sig": room.get("sig"), "retriaged": False}
+            st["shelf_retry"] = rs
+        if slot in bad:
+            if rs.get("retriaged") or not route.get("use_visual_decision"):
+                return None  # thị giác vẫn chọn lại vị trí đã sai -> để model quyết, không đoán
+            rs["retriaged"] = True
+            avoid = ", ".join(f"SLOT_{k}" for k in sorted(bad))
+            return {
+                "type": "visual_triage_shelf",
+                "query": f"{request}\n\nLưu ý: {avoid} đã thử và SAI (ổ khoá không mở) — chọn một SLOT khác khớp mô tả nhất.",
+                "reason": f"mở khoá thất bại với {avoid} — hỏi lại Multimodal Decision, loại vị trí đã sai",
+            }
+
     pend = st.get("pending_stamp") if isinstance(st.get("pending_stamp"), Mapping) else {}
     stamp = ""
-    if pend and pend.get("sig") == room.get("sig") and (pend.get("slot") in (None, slot)):
+    # Lần thử lại: chỉ tin tem của ĐÚNG ấn bản mới (slot khớp), không dùng lại tem của ấn bản đã sai.
+    slot_ok = (pend.get("slot") == slot) if retry else (pend.get("slot") in (None, slot))
+    if pend and pend.get("sig") == room.get("sig") and slot_ok:
         stamp = str(pend.get("value") or "")
     if not stamp:
         btn = RK.shelf_slot_buttons(snapshot).get(slot)
@@ -170,9 +216,7 @@ def shelf(snapshot: Mapping[str, Any], route: Mapping[str, Any], ctx: Mapping[st
     wheels = RK.wheel_buttons(snapshot)
     if not wheels:
         return _open(snapshot, LOCK_STEMS, "mở ổ khoá số")
-    unlock_tries = [e for e in _tried_since(memory, since) if e.get("ok") and AU.has_any(e.get("name"), RK.UNLOCK_STEMS)]
-    if unlock_tries:
-        return None
+    # Runner tự xoay bánh theo mã & bấm mở chốt; số lần mở chốt đã chặn ở trên (tối đa 2).
     two = AU.digits_only(stamp)[-2:]
     if len(two) != 2 or len(wheels) != 3:
         return None
