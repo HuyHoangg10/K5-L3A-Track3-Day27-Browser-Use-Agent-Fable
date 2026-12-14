@@ -1,4 +1,4 @@
-# Tên nhóm: Fable
+# Team: Fable
 
 | Họ tên | Email @vinuni.edu.vn | Mã học viên |
 |---|---|---|
