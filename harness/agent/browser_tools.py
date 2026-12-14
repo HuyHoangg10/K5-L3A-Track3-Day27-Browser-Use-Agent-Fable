@@ -42,11 +42,47 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
 
     ref = str(action.get("ref") or "")
     item = _find_ref(snapshot, ref)
+    if item is None:
+        return {
+            "ok": False,
+            "error_code": "NOT_FOUND",
+            "need_reobserve": True,
+            "detail": f"ref {ref!r} không có trong snapshot hiện tại — quan sát lại trước khi thao tác",
+        }
 
-    # [Bước TODO 8.1] — Kiểm `item is None` -> `NOT_FOUND`; kiểm trùng `(name, role)` -> lọc theo `region`
-    # hoặc trả `AMBIGUOUS_TARGET` (`need_reobserve=True`).
-    # [Bước TODO 8.2] — Gọi `st = ref_state(page, ref)`: nếu `!connected` hoặc lệch `fingerprint` -> trả `STALE_REF`.
-    _ = (item, ref_state)
+    # Nút/ô trùng `(role, name)`: phân giải theo vùng chứa `<fieldset><legend>` (action["region"]),
+    # không bao giờ chọn bừa theo thứ tự (.first / .nth).
+    role, name = item.get("role"), item.get("name")
+    twins = [r for r in (snapshot.get("refs") or []) if r.get("role") == role and r.get("name") == name]
+    if len(twins) > 1:
+        want_region = str(action.get("region") or "").strip()
+        matched = [r for r in twins if want_region and str(r.get("region") or "").strip() == want_region]
+        if len(matched) != 1:
+            regions = sorted({str(r.get("region") or "") for r in twins})
+            return {
+                "ok": False,
+                "error_code": "AMBIGUOUS_TARGET",
+                "need_reobserve": True,
+                "detail": f"{len(twins)} phần tử cùng ({role}, {name!r}); cần ghi rõ region ∈ {regions}",
+            }
+        item = matched[0]
+        ref = str(item.get("ref") or "")
+
+    # Chống STALE_REF: node phải còn trong DOM và vân tay A11y không đổi kể từ lúc quan sát.
+    try:
+        st = ref_state(page, ref) or {}
+    except Exception as e:  # noqa: BLE001 — trang đang điều hướng
+        st = {"connected": False, "error": type(e).__name__}
+    if not st.get("connected") or st.get("fingerprint") != item.get("fingerprint"):
+        return {
+            "ok": False,
+            "error_code": "STALE_REF",
+            "need_reobserve": True,
+            "detail": (
+                f"ref {ref} đã cũ (connected={st.get('connected')}, "
+                f"vân tay {item.get('fingerprint')!r} → {st.get('fingerprint')!r}) — quan sát lại vùng {item.get('region')!r}"
+            ),
+        }
 
     el = ref_handle(page, ref)
     if el is None:
