@@ -22,6 +22,7 @@ ID_TOKENS = {
     "booking": ("book", "reservation", "ticket"),
 }
 MAX_PROPS_TRIED = 4
+ACTION_TIMEOUT_MS = 5000
 
 
 def _fallback(code: str, detail: str) -> dict[str, Any]:
@@ -29,8 +30,17 @@ def _fallback(code: str, detail: str) -> dict[str, Any]:
 
 
 def _snap(page: Any, tag: str) -> dict[str, Any]:
-    wait_dom_settled(page)
-    raw = collect_raw(page, tag) or {}
+    raw: dict[str, Any] = {}
+    for _ in range(3):
+        wait_dom_settled(page)
+        try:
+            raw = collect_raw(page, tag) or {}
+            break
+        except Exception:  # noqa: BLE001 — trang có thể đang chuyển màn sau khi bấm gửi
+            try:
+                page.wait_for_load_state("load", timeout=ACTION_TIMEOUT_MS)
+            except Exception:  # noqa: BLE001
+                pass
     refs = []
     for it in raw.get("items") or []:
         if float(it.get("opacity", 1.0) or 0.0) < AU.INVISIBLE_OPACITY:
@@ -47,7 +57,7 @@ def _click(page: Any, ref: Mapping[str, Any]) -> bool:
     el = ref_handle(page, str(ref.get("ref")))
     if el is None:
         return False
-    el.click(timeout=2500)
+    el.click(timeout=ACTION_TIMEOUT_MS)
     return True
 
 
@@ -120,7 +130,7 @@ def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, 
             el = ref_handle(page, str(fields[key]["ref"]))
             if el is None:
                 return _fallback("STALE_REF", f"ô {key} đã rời DOM — chuyển Agent")
-            el.fill(value, timeout=2500)
+            el.fill(value, timeout=ACTION_TIMEOUT_MS)
         if not _click(page, fields["submit"]):
             return _fallback("STALE_REF", "nút gửi đã rời DOM — chuyển Agent")
         after = _snap(page, "p9")

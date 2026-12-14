@@ -122,8 +122,22 @@ def verify_outcome(
     >= 2 dòng -> ABORT_ERROR; ô aria-invalid -> FIX_FORM_AND_RESUBMIT; còn lại -> RETRY_SUBMIT_ONCE (chỉ 1 lần),
     chỉ gọi `tools["triage"]` khi không có tín hiệu cấu trúc nào (tiết kiệm chi phí ở lượt thật).
     """
+    memory = ctx.get("memory") if isinstance(ctx.get("memory"), dict) else None
+    st = F.internal(memory) if memory is not None else {}
+    try:
+        submit_count = int(ctx.get("submit_count") or 0)
+    except (TypeError, ValueError):
+        submit_count = 0
+
+    def _finish(cat: str, dec: str, why: str, *, ledger_checked: bool = False) -> SubmitDecision:
+        if memory is not None:
+            st["last_ledger_checked"] = bool(ledger_checked)
+            st["last_ledger_decision"] = dec
+            st["last_ledger_submit_count"] = submit_count
+        return _decision(cat, dec, why)
+
     if AU.otp_fields(snapshot):
-        return _decision("AUTH_HANDOFF_REQUIRED", "REQUIRE_HANDOFF", "trang hiện ô one-time-code — chủ thẻ tự nhập mã")
+        return _finish("AUTH_HANDOFF_REQUIRED", "REQUIRE_HANDOFF", "trang hiện ô one-time-code — chủ thẻ tự nhập mã")
     exp = _expected(ctx)
     rows: list[Mapping[str, Any]] = []
     read_ok = False
@@ -137,17 +151,15 @@ def verify_outcome(
             read_ok = False
     ours = [r for r in rows if _row_is_ours_paid(r, exp)]
     if len(ours) == 1:
-        return _decision("AMBIGUOUS_COMMIT", "PROCEED_TO_OTP", "Sổ giao dịch có đúng 1 biên lai PAID khớp đủ 5 cột")
+        return _finish("AMBIGUOUS_COMMIT", "PROCEED_TO_OTP", "Sổ giao dịch có đúng 1 biên lai PAID khớp đủ 5 cột", ledger_checked=True)
     if len(ours) >= 2:
-        return _decision("AMBIGUOUS_COMMIT", "ABORT_ERROR", "Sổ có >= 2 biên lai PAID của phiếu — không gửi thêm")
+        return _finish("AMBIGUOUS_COMMIT", "ABORT_ERROR", "Sổ có >= 2 biên lai PAID của phiếu — không gửi thêm", ledger_checked=True)
     invalid = [r for r in AU.form_controls(snapshot) if r.get("aria_invalid")]
     if invalid:
         names = ", ".join(str(r.get("name")) for r in invalid[:4])
-        return _decision("FIXABLE_FORM_ERROR", "FIX_FORM_AND_RESUBMIT", f"form báo ô không hợp lệ ({names}) — điền lại toàn bộ rồi gửi")
+        return _finish("FIXABLE_FORM_ERROR", "FIX_FORM_AND_RESUBMIT", f"form báo ô không hợp lệ ({names}) — điền lại toàn bộ rồi gửi", ledger_checked=read_ok)
     if not read_ok:
-        return _decision("AMBIGUOUS_COMMIT", "ABORT_ERROR", "không đọc được Sổ giao dịch — không gửi lại mù")
-    memory = ctx.get("memory") if isinstance(ctx.get("memory"), dict) else None
-    st = F.internal(memory) if memory is not None else {}
+        return _finish("AMBIGUOUS_COMMIT", "ABORT_ERROR", "không đọc được Sổ giao dịch — không gửi lại mù", ledger_checked=False)
     retry_btn = any(RK.infer_field(b) == "pay" and AU.has_any(b.get("name"), RK.RETRY_STEMS) for b in AU.visible_refs(snapshot, role="button"))
     category = "AMBIGUOUS_COMMIT" if retry_btn else ""
     if not category:
@@ -160,10 +172,12 @@ def verify_outcome(
                 category = ""
         category = category or "AMBIGUOUS_COMMIT"
     if category == "FIXABLE_FORM_ERROR":
-        return _decision(category, "FIX_FORM_AND_RESUBMIT", "thông báo lỗi biểu mẫu — điền lại toàn bộ rồi gửi")
+        return _finish(category, "FIX_FORM_AND_RESUBMIT", "thông báo lỗi biểu mẫu — điền lại toàn bộ rồi gửi", ledger_checked=True)
     if category == "AUTH_HANDOFF_REQUIRED":
-        return _decision(category, "REQUIRE_HANDOFF", "kết cục yêu cầu xác thực chủ thẻ")
-    if int(st.get("retries_issued") or 0) >= 1:
-        return _decision(category, "ABORT_ERROR", "đã gửi lại 1 lần mà Sổ vẫn chưa có biên lai PAID — dừng")
-    st["retries_issued"] = int(st.get("retries_issued") or 0) + 1
-    return _decision(category, "RETRY_SUBMIT_ONCE", "Sổ chưa có biên lai PAID khớp 5 cột (dòng tiền tố/FAILED không tính) — gửi lại đúng 1 lần")
+        return _finish(category, "REQUIRE_HANDOFF", "kết cục yêu cầu xác thực chủ thẻ", ledger_checked=True)
+    if int(st.get("retries_issued") or 0) >= 1 and st.get("last_retry_submit_count") != submit_count:
+        return _finish(category, "ABORT_ERROR", "đã gửi lại 1 lần mà Sổ vẫn chưa có biên lai PAID — dừng", ledger_checked=True)
+    if st.get("last_retry_submit_count") != submit_count:
+        st["retries_issued"] = int(st.get("retries_issued") or 0) + 1
+        st["last_retry_submit_count"] = submit_count
+    return _finish(category, "RETRY_SUBMIT_ONCE", "Sổ chưa có biên lai PAID khớp 5 cột (dòng tiền tố/FAILED không tính) — gửi lại đúng 1 lần", ledger_checked=True)

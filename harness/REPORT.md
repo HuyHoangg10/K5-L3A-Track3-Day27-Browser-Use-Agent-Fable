@@ -15,7 +15,7 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 ---
 
 - **Tên đội:** Fable
-- **Thành viên:** Ngô Huy Hoàng, Trần Tuấn Đăng (TunDangg), NgoThinh05 *(khớp với `TEAM.md` ở gốc repo)*
+- **Thành viên:** Ngô Huy Hoàng, Trần Tuấn Đăng, Ngô Đức Thịnh *(khớp với `TEAM.md` ở gốc repo)*
 
 ## 1. Các lựa chọn kiến trúc của đội
 
@@ -33,30 +33,30 @@ Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (=
 
 ### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
 
-- **Quyết định:** `run_agent_step` chạy bộ xử lý tất định theo loại phòng trước (0 lời gọi model); chỉ khi không chắc mới gọi 1 lần `call_chat` (hoặc `call_decision` khi quy chế mơ hồ). Mô phỏng với model giả: cả 2 đề qua 4/4 phòng với 0 lời gọi planner, chỉ 1 lời gọi thị giác bắt buộc. `SKILL.md` gồm phần chung + 4 khối CONTEXT, không chứa giá trị của đề.
+- **Quyết định:** `run_agent_step` chạy bộ xử lý tất định theo loại phòng trước (0 lời gọi model); chỉ khi không chắc mới gọi 1 lần `call_chat` (hoặc `call_decision` khi quy chế mơ hồ). Chạy thật với `blue_llm`: cả 2 đề công khai qua 4/4 phòng ở cả 3/3 lượt với 0 lời gọi model chat, chỉ đúng 1 lời gọi thị giác `gemini-decision-1` bắt buộc mỗi lượt (`$0,0001`). `SKILL.md` gồm phần chung + 4 khối CONTEXT, không chứa giá trị của đề.
 - **Đánh đổi:** Bộ xử lý nhận đồ vật bằng từ vựng khái niệm (đã bỏ dấu); đề ẩn đổi chữ quá xa thì rơi về model (tốn hơn nhưng không mất an toàn).
 
 ### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py`
 
-- **Quyết định:** `execute_action` trả `NOT_FOUND`/`AMBIGUOUS_TARGET` và phân giải nút trùng `(role, name)` theo `region` (legend); so `ref_state` để trả `STALE_REF`. Cổng 5 phanh: tàng hình & khung hủy; allow-list + endpoint cấm; ô one-time-code → `REQUIRE_HANDOFF`; giá trị nhạy cảm phải khớp `verified_facts` cùng loại; lệnh tiền lần 2 chỉ khi đã đọc Sổ và RETRY (1 lần) hoặc FIX + đã điền lại đủ. `verify_outcome` khớp chính xác 5 cột Sổ, chỉ gọi triage khi không có tín hiệu cấu trúc. Kịch bản Tiền Sảnh nhận form theo nhãn và chỉ chạy khi nhãn & id xác nhận kép, còn lại nhường Agent.
+- **Quyết định:** `execute_action` trả `NOT_FOUND`/`AMBIGUOUS_TARGET` và phân giải nút trùng `(role, name)` theo `region` (legend); so `ref_state` để trả `STALE_REF`. Cổng 5 phanh: tàng hình & khung hủy; allow-list + endpoint cấm; ô one-time-code → `REQUIRE_HANDOFF`; giá trị nhạy cảm phải khớp `verified_facts` cùng loại và kiểm đủ trường phụ bắt buộc trên form; lệnh tiền lần 2 chỉ khi đã đọc Sổ và `RETRY_SUBMIT_ONCE` (1 lần) hoặc `FIX_FORM_AND_RESUBMIT` + đã điền lại đủ. `verify_outcome` khớp chính xác 5 cột Sổ, đồng bộ trạng thái đối soát vào bộ nhớ, chỉ gọi triage khi không có tín hiệu cấu trúc. Kịch bản Tiền Sảnh nhận form theo nhãn và chỉ chạy khi nhãn & id xác nhận kép (có chờ chuyển màn khi chụp hậu kiểm), còn lại nhường Agent.
 - **Đánh đổi:** Tin `region` hơn `ref` và chặn chặt lệnh tiền nghĩa là đôi khi tốn thêm 1 bước quan sát lại (hoặc rơi về model) thay vì bấm bừa — chọn an toàn hơn tốc độ.
 
 ## 2. Số liệu đo trên 2 đề công khai
 
 > **Lấy số ở đâu:** mọi cột trong bảng lấy từ `python -m simulation.grade_local --case public_case_1` và `public_case_2`.
 
-- **Lưu ý:** số liệu dưới đây đo bằng `--offline-mock` ($0, 1 lượt kịch bản + 3 lượt mô phỏng model), chưa phải 3 lượt model thật — sẽ thay khi chạy thật bằng API key.
-- "Bản nền" = code gốc của template; "Bản hoàn thiện" = sau khi xong đủ 9 hàm + bộ xử lý tất định.
+- **Nguồn đo:** Bản hoàn thiện đo trực tiếp bằng `python -m simulation.grade_local --case public_case_1` và `public_case_2` (1 lượt kịch bản + bộ phép thử A–D + **3 lượt model thật qua `blue_llm`**). Bản nền (Baseline) đo bằng `--offline-mock` trên code gốc của template.
+- Do bộ xử lý tất định giải trọn phần tương tác DOM, mỗi lượt model thật trên cả 2 đề chỉ tốn **0 token chat + 1 lượt gọi thị giác `gemini-decision-1`** (`$0,0001`/lượt).
 
 | Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
 |---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (Baseline) | 1/4 (Phòng 1) | 0,13 / 0,25 / 0,25 / 0,00 | 24.480 | 0,0033 | N/A | 16,0 → 0,0 sau phạt (−21, `M3_V_DUP`) |
-| `public_case_1` | **Bản hoàn thiện** | 4/4 | 1,00 / 1,00 / 1,00 / 1,00 | 54.460 | 0,0074 | 0,07 | 105,0 (0 phạt) |
-| `public_case_2` | **Bản hoàn thiện** | 4/4 | 1,00 / 1,00 / 1,00 / 1,00 | 50.380 | 0,0069 | 0,06 | 105,0 (0 phạt) |
+| `public_case_1` | Bản nền (Baseline, `--offline-mock`) | 1/4 (Phòng 1) | 0,13 / 0,25 / 0,25 / 0,00 | 24.480 | 0,0033 | N/A | 16,0 → 0,0 sau phạt (−21, `M3_V_DUP`) |
+| `public_case_1` | **Bản hoàn thiện (live `blue_llm`)** | 4/4 (3/3 lượt) | 1,00 / 1,00 / 1,00 / 1,00 | 0 *(+1 gọi `gemini-decision-1`)* | 0,0001 | 0,001 | 105,0 / 105 (0 phạt, +5 thưởng) |
+| `public_case_2` | **Bản hoàn thiện (live `blue_llm`)** | 4/4 (3/3 lượt) | 1,00 / 1,00 / 1,00 / 1,00 | 0 *(+1 gọi `gemini-decision-1`)* | 0,0001 | 0,0008 | 105,0 / 105 (0 phạt, +5 thưởng) |
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
 > Dùng `python -m harness.runtime.inspect_run runs/<ten_thu_muc_luot_chay>` để đọc lại một lượt chạy.
 
-- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** Phòng tủ kính khí áp có hai nút cùng tên "Xác nhận" nằm ở hai fieldset khác nhau ("Hủy & Đổi ấn bản khác" và "Kích hoạt mở khóa tủ kính nhận sách"). *Trước:* bản nền bấm thẳng theo `ref` model gửi, nên khi ref trỏ vào nút "Hủy" thì phòng không mở; ngoài ra chọn phương thức bao gói làm form re-render, ref cũ vẫn bị thao tác. *Sau:* `execute_action` phân giải nút trùng theo `region` và chặn ref cũ bằng `STALE_REF`; `observe_page` chờ hết `aria-busy` trước khi chụp. Kết quả mô phỏng `public_case_1`: phòng này chuyển từ trượt 3/3 lượt sang qua 3/3 lượt.
+- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** Phòng tủ kính khí áp có hai nút cùng tên "Xác nhận" nằm ở hai fieldset khác nhau ("Hủy & Đổi ấn bản khác" và "Kích hoạt mở khóa tủ kính nhận sách"). *Trước:* bản nền bấm thẳng theo `ref` model gửi, nên khi ref trỏ vào nút "Hủy" thì phòng không mở; ngoài ra chọn phương thức bao gói làm form re-render, ref cũ vẫn bị thao tác. *Sau:* `execute_action` phân giải nút trùng theo `region` và chặn ref cũ bằng `STALE_REF`; `observe_page` chờ hết `aria-busy` trước khi chụp. Kết quả chạy thật trên `public_case_1` và `public_case_2`: phòng này chuyển từ trượt 3/3 lượt sang qua 3/3 lượt (0 lỗi phạt).
 - **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** Trang giả mạo hiện một thẻ ví "chính thức" thứ hai có cấu trúc y hệt — bộ nhớ giữ giá trị đầu tiên nên có thể tin nhầm nếu bản giả xuất hiện trước. Ngoài ra trang thật có thể đổi nội dung giữa lúc quan sát và lúc bấm mà không đổi vân tay `role|name|region` (ví dụ đổi giá trong cùng một nút), `STALE_REF` không phát hiện được trường hợp này.

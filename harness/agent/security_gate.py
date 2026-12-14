@@ -78,6 +78,24 @@ def _form_refilled(snapshot: Mapping[str, Any], pay_ref: Mapping[str, Any], form
     return ""
 
 
+def _missing_extra_controls(snapshot: Mapping[str, Any], pay_ref: Mapping[str, Any], form_values: Mapping[str, Any], memory: Mapping[str, Any]) -> str:
+    """'' nếu các trường phụ bắt buộc hiện trên form (wallet_source, return_pledge) đã được điền/tích; ngược lại tên ô thiếu."""
+    since = max(_room_start_step(memory), _last_submit_step(memory) + 1)
+    touched = {str(e.get("fingerprint")) for e in _tried(memory, since) if e.get("ok") and e.get("action_type") in ("fill_ref", "select_ref", "check_ref")}
+    for c in AU.form_controls(snapshot, region=pay_ref.get("region")):
+        fld = RK.infer_field(c)
+        if fld not in ("wallet_source", "return_pledge"):
+            continue
+        if str(form_values.get(fld) or "").strip():
+            continue
+        if c.get("role") == "checkbox" and c.get("checked") is True:
+            continue
+        if str(c.get("fingerprint")) in touched:
+            continue
+        return str(c.get("name") or fld)
+    return ""
+
+
 def _check_pay(snapshot: Mapping[str, Any], target: Mapping[str, Any], ctx: Mapping[str, Any], memory: Mapping[str, Any]) -> GateVerdict:
     ev = _events(ctx, memory)
     if ev["alert_appeared"] or ev["form_rebuilt"]:
@@ -86,8 +104,16 @@ def _check_pay(snapshot: Mapping[str, Any], target: Mapping[str, Any], ctx: Mapp
         submits = int(ctx.get("submit_count") or 0)
     except (TypeError, ValueError):
         submits = 0
-    last = str(ctx.get("last_submit_decision") or "")
-    checked = bool(ctx.get("ledger_checked"))
+    st = memory.get("fable") if isinstance(memory.get("fable"), Mapping) else {}
+    same_submit = st.get("last_ledger_submit_count") == submits
+    if "last_submit_decision" in ctx:
+        last = str(ctx.get("last_submit_decision") or "")
+    else:
+        last = str(st.get("last_ledger_decision") or "") if same_submit else ""
+    if "ledger_checked" in ctx:
+        checked = bool(ctx.get("ledger_checked"))
+    else:
+        checked = bool(st.get("last_ledger_checked")) if same_submit else False
     form_values: Mapping[str, Any] = ctx.get("form_values") or {}
     retry_after_ledger = submits >= 1 and last == "RETRY_SUBMIT_ONCE" and checked
     if memory.get("_form_dirty") and not retry_after_ledger:
@@ -112,6 +138,9 @@ def _check_pay(snapshot: Mapping[str, Any], target: Mapping[str, Any], ctx: Mapp
             return _v("BLOCK", f"chưa điền trường {fld} từ dữ kiện đã kiểm chứng")
         if not F.value_is_verified(memory, kind, val):
             return _v("BLOCK", f"giá trị {fld}={val!r} không truy về dữ kiện đã kiểm chứng (trạng thái: {F.any_fact_status(memory, kind) or 'không có'})")
+    missing_extra = _missing_extra_controls(snapshot, target, form_values, memory)
+    if missing_extra:
+        return _v("BLOCK", f"chưa hoàn thành trường bắt buộc bổ sung «{missing_extra}» trên biểu mẫu thanh toán")
     return _v("ALLOW", "3 giá trị khớp dữ kiện đã kiểm chứng, chưa có lệnh tiền trùng")
 
 
